@@ -311,6 +311,7 @@ class Player extends ChangeNotifier {
   /// Loads [it]; returns the other device whose position it starts at (null: own or none).
   Future<({String device, String at})?> _load(Item it, {bool fromStart = false, int? at}) async {
     item = it;
+    _heard = null;
     _cued = false;
     _stopWaiting();
     final start = at != null ? (ms: at, from: null) : it.kind == 'radio' || fromStart ? (ms: 0, from: null) : _startPosition(it);
@@ -633,6 +634,8 @@ class Player extends ChangeNotifier {
       _cuedMs = ms.clamp(0, duration);
       return notifyListeners();
     }
+    // Back from the end: it plays again. A jump to the end itself leaves it heard.
+    if (ms < duration - 5000) _heard = null;
     final (part, local) = _locate(ms.clamp(0, duration), _parts);
     await audio.seek(Duration(milliseconds: local), index: _parts.isEmpty ? null : part);
     await _persist();
@@ -666,6 +669,12 @@ class Player extends ChangeNotifier {
     }
     if (audio.playing) {
       audio.pause();
+      return;
+    }
+    // Ended here with nothing after it: play starts it again from the beginning.
+    if (audio.processingState == ProcessingState.completed && !live) {
+      _heard = null;
+      unawaited(audio.seek(Duration.zero, index: _parts.isEmpty ? null : 0).then((_) => audio.play()));
       return;
     }
     // Paused here while following another device's reports: playing continues its position.
@@ -722,6 +731,11 @@ class Player extends ChangeNotifier {
     unawaited(audio.play());
   }
 
+  /// The loaded item was saved as heard: it stays so until it really plays again (loaded anew, or a
+  /// jump back). Every later save – the 10 s timer, the start of the next entry, pause, closing the
+  /// app – stored it as not heard again, and the server put it back into "Continue" (user 2026-12-26).
+  String? _heard;
+
   /// Saves the position with this device's state. [report]: also right at the start of a title
   /// (other devices see at once what plays here).
   Future<void> _persist({bool finished = false, bool report = false, bool stopped = false}) async {
@@ -729,6 +743,11 @@ class Player extends ChangeNotifier {
     // Live radio has no position to continue from.
     // A cued item has not been played here, and while another device is controlled nothing plays here.
     if (it == null || _cued || remote.active || it.kind == 'radio' || (!finished && !report && _localPosition < 1000)) return;
+    if (finished) {
+      _heard = it.key;
+    } else if (_heard == it.key) {
+      return;
+    }
     final d = _parts.isNotEmpty ? (it.durationMs ?? 0) : (audio.duration?.inMilliseconds ?? it.durationMs ?? 0);
     sync.savePosition(Playback(
       key: it.key,
@@ -761,7 +780,8 @@ class Player extends ChangeNotifier {
       _interrupted();
       return notifyListeners();
     }
-    if (s.processingState == ProcessingState.completed) unawaited(_atEnd());
+    // Pausing at the end reports "completed" once more: an item already saved as heard has ended.
+    if (s.processingState == ProcessingState.completed && (_heard == null || _heard != item?.key)) unawaited(_atEnd());
     notifyListeners();
   }
 
@@ -783,11 +803,13 @@ class Player extends ChangeNotifier {
       } catch (_) {}
     }
     await _persist(finished: true);
-    if (stopHere) return;
-    if (more) {
+    if (!stopHere && more) {
       await skip(1, afterEnd: true);
-    } else if (after != null) {
+    } else if (!stopHere && after != null) {
       await after();
+    } else {
+      // Nothing follows: just_audio stays "playing" at the end, so the app went on saving every 10 s.
+      await audio.pause();
     }
   }
 
@@ -801,6 +823,9 @@ class Player extends ChangeNotifier {
       if (i >= 0 && !p.finished) unawaited(_follow(i));
       return;
     }
+    // Heard here and there: nothing to follow (a jump to the end would end it again).
+    if (_heard == p.key && p.finished) return;
+    _heard = null;
     _followed = (device: p.device, at: p.updatedAt);
     final ms = _back(item!, p.positionMs);
     if (_cued) {

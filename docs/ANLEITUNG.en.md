@@ -141,8 +141,13 @@ button. On screens narrower than the Tesla's (less than 420 px right of the cove
 buttons stack under the cover; the controls stay at the bottom right. Links in show notes are
 shown as text only.
 
-The Tesla browser does not pass the steering wheel buttons or ⏭ and ⏮ of the music bar on to web
-pages; from the music bar only pause/play arrives. So the web player is operated on the screen.
+With Tesla software 2026.44.25.4 the web player can for the first time be fully controlled with the
+steering wheel buttons: ⏭ and ⏮ change the title, or the chapter in episodes and audiobooks with
+chapters. With older software only pause/play arrived from the music bar.
+
+With music the web player loads the next title into the cache in advance, so that it also starts while
+the browser is minimised, and removes it again after playing. What you save yourself stays. In other
+browsers this applies only to titles up to 48 kHz. From 0.3.6.
 
 <p align="center">
   <img src="screenshots/web-player.webp" alt="Web player in the size of the car screen" width="580">

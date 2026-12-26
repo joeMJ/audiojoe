@@ -17,6 +17,8 @@ export interface OfflineEntry {
   transcoded?: boolean;
   error?: string;
   added: string;
+  /** Saved ahead by the player (the next title): goes again once it is neither playing nor next. */
+  ahead?: boolean;
 }
 
 const listeners = new Set<() => void>();
@@ -43,7 +45,12 @@ export async function addOffline(items: Item[]) {
   const base = Date.now();
   let n = 0;
   for (const it0 of items.filter((i) => ["track", "episode", "book"].includes(i.kind))) {
-    if (await offlineEntry(it0.key)) continue;
+    const have = await idbGet<OfflineEntry>("offline", it0.key);
+    if (have) {
+      // Saved ahead before, now wanted by the user: stays.
+      if (have.ahead) await keepAsSaved(it0.key);
+      continue;
+    }
     // Books need their parts; list entries do not carry them.
     let it = it0;
     if (it.kind === "book" && !it.parts) {
@@ -61,6 +68,36 @@ export async function addOffline(items: Item[]) {
   }
   notify();
   void process();
+}
+
+async function keepAsSaved(key: string) {
+  if (live?.key === key) live.ahead = false; // the running download writes its entry when done
+  const e = await idbGet<OfflineEntry>("offline", key);
+  if (e) await idbPut("offline", key, { ...e, ahead: false });
+}
+
+/** Whether a copy would sound as the stream does: copies are at most 48 kHz (for the car). */
+const sameQuality = (it: Item) => /Tesla/i.test(navigator.userAgent) || (it.quality?.sample_rate ?? 0) <= 48_000;
+
+/** The next title of the music, saved while the current one plays (user 2026-12-26 "280"): the
+ *  minimised browser in the car did not start titles that are not in the cache. Before all other
+ *  waiting downloads. */
+export async function saveAhead(it: Item) {
+  if (!online || !sameQuality(it) || (await offlineEntry(it.key))) return;
+  await idbPut("items", it.key, it);
+  await idbPut("offline", it.key, {
+    key: it.key, title: it.title, subtitle: it.subtitle ?? "", status: "queued", progress: 0,
+    source: it.quality ?? null, added: new Date(0).toISOString(), ahead: true,
+  } satisfies OfflineEntry);
+  notify();
+  void process();
+}
+
+/** Titles saved ahead go again, except `keys` (what plays now and next). */
+export async function keepAhead(keys: string[]) {
+  for (const e of await idbAll<OfflineEntry>("offline")) {
+    if (e.ahead && !keys.includes(e.key)) await removeFromOffline(e.key);
+  }
 }
 
 // Played media leave the cache when the switch is on (per device); the current item stays.

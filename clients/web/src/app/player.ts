@@ -8,9 +8,9 @@
 
 import { OFFLINE_CACHE, offlineUrl } from "../offline";
 import { api, online, onConnection, type Item, type Playback, type Quality } from "./api";
-import { dropPlayed, keepCurrent, offlineEntry, onOfflineChange, partKey } from "./downloads";
+import { dropPlayed, keepAhead, keepCurrent, offlineEntry, onOfflineChange, partKey, saveAhead } from "./downloads";
 import { idbAll, idbGet, idbPut } from "./idb";
-import { localPosition, onRemote, savePosition } from "./sync";
+import { localPosition, onRemote, savePosition, type PositionUpdate } from "./sync";
 import { playbackPrefs } from "./prefs";
 
 /** The continue-list entry being played (an album for music): its successor plays next. */
@@ -141,8 +141,16 @@ async function startPosition(it: Item): Promise<{ ms: number; from?: Playback }>
   return { ms: other || longAgo(best.updated_at) ? back(it, best.position_ms) : best.position_ms, from: other ? best : undefined };
 }
 
-let nextAfter: ((e: Entry) => Promise<(() => Promise<void>) | null>) | null = null;
-export const setNextAfter = (f: typeof nextAfter) => void (nextAfter = f);
+/** What plays after a list entry, ready to load. `started` runs once it plays. */
+export interface Next { queue: Item[]; index: number; entry?: Entry; started?: () => void }
+/** Set by the UI: the entry after `e` in its list (only asks, changes nothing), and what happens to
+ *  the list when `e` is over (an album leaves it). */
+let nextAfter: ((e: Entry) => Promise<Next | null>) | null = null;
+let entryOver: ((e: Entry) => void) | null = null;
+export const setNextAfter = (next: typeof nextAfter, over: typeof entryOver) => {
+  nextAfter = next;
+  entryOver = over;
+};
 
 /** The queue (e.g. an album) on this device, so a reload continues it instead of one title.
  *  The server keeps it too, so another device taking over the title continues the queue. */
@@ -215,11 +223,27 @@ async function seekGlobal(ms: number, autoplay: boolean) {
     // Music has no speed button (the heart is there, user 2026-11-09): always 1.0×.
     audio.playbackRate = it.kind === "track" ? 1 : state.rate;
     audio.addEventListener("loadedmetadata", () => local > 0 && (audio.currentTime = local), { once: true });
-    if (autoplay) await audio.play().catch(() => notify());
+    if (autoplay) await startSound();
   } else {
     audio.currentTime = local;
   }
   notify();
+}
+
+/** Starts the sound. A refused start (the browser is minimised, no tap before it) is tried again a few
+ *  times; a pause, another title or a source that fails (event "error") ends the attempts. */
+const START_AGAIN = [500, 2000, 5000, 10000];
+let startTimer: number | undefined;
+async function startSound(attempt = 0) {
+  clearTimeout(startTimer);
+  const src = audio.src;
+  try {
+    await audio.play();
+  } catch (e) {
+    notify();
+    if ((e as DOMException).name !== "NotAllowedError" || audio.src !== src || attempt >= START_AGAIN.length) return;
+    startTimer = window.setTimeout(() => audio.src === src && audio.paused && void startSound(attempt + 1), START_AGAIN[attempt]);
+  }
 }
 
 /** Per part of the loaded item: its copy is complete in the cache (also parts of a book that is
@@ -236,9 +260,9 @@ async function hasLocal(it: Item, part: number): Promise<boolean> {
     return false;
   }
 }
+const localOf = (it: Item) => Promise.all([...Array(Math.max(1, it.parts?.length ?? 0)).keys()].map((i) => hasLocal(it, i)));
 async function scanLocal(it: Item) {
-  const n = Math.max(1, it.parts?.length ?? 0);
-  localParts = await Promise.all([...Array(n).keys()].map((i) => hasLocal(it, i)));
+  localParts = await localOf(it);
   state.fromCache = localParts.every(Boolean);
 }
 
@@ -248,31 +272,55 @@ function srcFor(it: Item, part: number): string {
   return `/api/v1/stream/${encodeURIComponent(it.key)}${multi ? `?part=${part}` : ""}`;
 }
 
+/** Everything that has to be looked up before an item can play. */
+interface Source { local: boolean[]; off?: { delivered?: Quality | null; transcoded?: boolean }; ms: number }
+async function sourceOf(it: Item, fromStart: boolean): Promise<Source> {
+  const local = await localOf(it);
+  const off = local.every(Boolean) ? await offlineEntry(it.key) : undefined;
+  return { local, off, ms: it.kind === "radio" || fromStart ? 0 : (await startPosition(it)).ms };
+}
+
+let loads = 0;
 async function load(it: Item, autoplay: boolean, cue = false, fromStart = false) {
+  const n = ++loads;
+  setItem(it);
+  const src = await sourceOf(it, fromStart);
+  // Another title was chosen meanwhile.
+  if (n !== loads) return;
+  void dropPlayed();
+  await begin(it, src, autoplay, cue);
+}
+
+function setItem(it: Item) {
   state.item = it;
+  heard = "";
+  ready = null;
   keepCurrent(it.key);
   state.part = 0;
+  clearTimeout(startTimer);
   audio.removeAttribute("src");
   stopWaiting();
-  await scanLocal(it);
-  const cached = state.fromCache;
-  const off = cached ? await offlineEntry(it.key) : undefined;
-  state.delivered = cached ? off?.delivered ?? it.quality : it.quality;
-  state.transcoded = cached ? !!off?.transcoded : false;
-  const start = it.kind === "radio" || fromStart ? { ms: 0 } : await startPosition(it);
+}
+
+/** Loads and starts the item set before, without waiting for anything up to `audio.play()`. */
+async function begin(it: Item, src: Source, autoplay: boolean, cue = false) {
+  localParts = src.local;
+  state.fromCache = src.local.every(Boolean);
+  state.delivered = state.fromCache ? src.off?.delivered ?? it.quality : it.quality;
+  state.transcoded = state.fromCache ? !!src.off?.transcoded : false;
   mediaSession(it);
-  void dropPlayed();
   if (cue) {
     // Ready, paused, nothing loaded until play is pressed (a live stream would keep loading).
-    cuedMs = start.ms;
+    cuedMs = src.ms;
     return notify();
   }
+  const started = seekGlobal(src.ms, autoplay);
   // Radio has no position; one entry still marks it as the last thing played on any device.
   if (it.kind === "radio") {
     void savePosition({ key: it.key, position_ms: 0, duration_ms: null, finished: false, updated_at: new Date().toISOString(),
       title: it.title, subtitle: it.subtitle ?? "" });
   }
-  await seekGlobal(start.ms, autoplay);
+  await started;
 }
 
 /** After a restart: the last unfinished item of any device, paused at its position. */
@@ -318,6 +366,7 @@ export async function cueLast() {
 
 export function toggle() {
   if (!state.item) return;
+  clearTimeout(startTimer);
   if (state.waiting) {
     // Waiting after a break shows as playing: pause stops waiting, the position stays.
     stopWaiting();
@@ -328,17 +377,27 @@ export function toggle() {
     if (state.item.kind === "radio") void load(state.item, true);
     else void seekGlobal(cuedMs, true);
   } else if (!audio.paused) audio.pause();
-  else if (pausedAt !== undefined && rewinds(state.item) && Date.now() - pausedAt >= LONG_PAUSE_MS) {
+  else if (audio.ended && !isLive()) {
+    // Ended with nothing after it: play starts it again from the beginning.
+    heard = "";
+    void seekGlobal(0, false).then(() => audio.play());
+  } else if (pausedAt !== undefined && rewinds(state.item) && Date.now() - pausedAt >= LONG_PAUSE_MS) {
     void seekGlobal(back(state.item, position()), false).then(() => audio.play());
   } else void audio.play();
 }
 
 export function seekBy(ms: number) {
-  void seekGlobal(Math.max(0, Math.min(duration(), position() + ms)), state.playing).then(() => persist());
+  jump(Math.max(0, Math.min(duration(), position() + ms)));
 }
 
 export function seekTo(fraction: number) {
-  void seekGlobal(duration() * fraction, state.playing).then(() => persist());
+  jump(duration() * fraction);
+}
+
+function jump(ms: number) {
+  // Back from the end: it plays again. A jump to the end itself leaves it heard.
+  if (ms < duration() - 5000) heard = "";
+  void seekGlobal(ms, state.playing).then(() => persist());
 }
 
 const RATES = [1, 1.2, 1.5, 2];
@@ -363,18 +422,27 @@ export async function skip(d: 1 | -1) {
 /** "Next podcast" / "Next album": the item counts as heard (an album leaves its list) and the
  *  next entry of the same continue list plays. */
 export async function finishAndNext() {
-  const after = state.entry && nextAfter ? await nextAfter(state.entry).catch(() => null) : null;
-  if (!after) return;
-  await persist(true);
-  void dropPlayed();
-  await after();
+  const entry = state.entry, n = loads;
+  const next = entry && nextAfter ? await nextAfter(entry).catch(() => null) : null;
+  if (!entry || !next) return;
+  const src = await sourceOf(next.queue[next.index], false);
+  if (n === loads) await change({ next, src, fromStart: false }, entry);
 }
 
-async function persist(finished = false) {
+/** The key of the loaded item once it was saved as heard: it stays so until it really plays again
+ *  (loaded anew, started again, a jump back). Every later save – the start of the next entry, the 10 s
+ *  timer, minimising – stored it as not heard again, and the server put it back into "Continue"
+ *  (user 2026-12-26). */
+let heard = "";
+
+/** The position to save now; null when there is none. */
+function snapshot(finished: boolean): PositionUpdate | null {
   const it = state.item;
   // Live radio has no position to continue from.
-  if (!it || it.kind === "radio" || !audio.src || (!finished && position() < 1000)) return;
-  await savePosition({
+  if (!it || it.kind === "radio" || !audio.src || (!finished && position() < 1000)) return null;
+  if (finished) heard = it.key;
+  else if (heard === it.key) return null;
+  return {
     key: it.key,
     position_ms: Math.round(position()),
     duration_ms: Math.round(duration()) || null,
@@ -385,7 +453,79 @@ async function persist(finished = false) {
     // Other devices see what plays here and can take it over.
     state: finished ? "stopped" : audio.paused ? "paused" : "playing",
     kind: "web",
-  });
+  };
+}
+
+async function persist(finished = false) {
+  const p = snapshot(finished);
+  if (p) await savePosition(p);
+}
+
+// ---------------------------------------------------------------- the next title, prepared
+
+// Minimised, the car's browser started no next title at the end of the current one (user 2026-12-26):
+// everything needed is looked up while the current one still plays, so at its end the next one starts at
+// once, and only then the old one is saved.
+
+interface Prepared { next: Next; src: Source; fromStart: boolean }
+/** For the loaded item: what follows (null: nothing), looked up at `at`. */
+let ready: { at: number; stale: boolean; what: Prepared | null } | null = null;
+let preparing = false;
+
+/** What plays after the loaded item: the next title of the queue, else the next entry of its list. */
+async function lookUpNext(): Promise<Prepared | null> {
+  const more = state.index + 1 < state.queue.length;
+  const next = more
+    ? { queue: state.queue, index: state.index + 1, entry: state.entry }
+    : state.entry && nextAfter ? await nextAfter(state.entry).catch(() => null) : null;
+  // The next title of a queue starts at its beginning.
+  return next ? { next, src: await sourceOf(next.queue[next.index], more), fromStart: more } : null;
+}
+
+/** While playing: looks up what follows, again after a change and once more shortly before the end. */
+async function prepareNext() {
+  if (preparing || isLive() || !state.item || state.waiting) return;
+  const left = duration() - position(), now = Date.now();
+  if (ready && !(ready.stale && now - ready.at > 5000) && !(left < 20_000 && now - ready.at > 30_000)) return;
+  preparing = true;
+  const n = loads, item = state.item;
+  try {
+    const what = await lookUpNext();
+    if (n !== loads || item !== state.item) return;
+    ready = { at: Date.now(), stale: false, what };
+    const it = what?.next.queue[what.next.index];
+    await keepAhead([item.key, it?.key ?? ""]);
+    if (it?.kind === "track" && !what!.src.local.every(Boolean)) await saveAhead(it);
+  } catch {
+    /* looked up at the end instead */
+  } finally {
+    preparing = false;
+  }
+}
+/** A copy was finished or removed: the prepared title plays from the copy, or no longer. */
+async function recheckNext() {
+  const what = ready?.what;
+  if (!what) return;
+  const src = await sourceOf(what.next.queue[what.next.index], what.fromStart);
+  if (ready && ready.what === what) ready.what = { ...what, src };
+}
+
+/** The loaded item is over: starts what follows, then saves the old one as heard. */
+async function change(p: Prepared, over?: Entry) {
+  const old = snapshot(true);
+  const { next, src } = p, it = next.queue[next.index];
+  loads++;
+  state.queue = next.queue;
+  state.index = next.index;
+  state.entry = next.entry;
+  setItem(it);
+  const started = begin(it, src, true);
+  saveQueue();
+  if (over) entryOver?.(over);
+  next.started?.();
+  if (old) await savePosition(old).catch(() => undefined);
+  void dropPlayed();
+  await started;
 }
 
 function mediaSession(it: Item) {
@@ -409,6 +549,8 @@ function mediaSession(it: Item) {
 let saveTimer: number | undefined;
 audio.addEventListener("play", () => {
   state.playing = true;
+  // Started again after its end (by the browser's own controls as well).
+  if (!audio.ended && heard === state.item?.key) heard = "";
   pausedAt = undefined;
   clearInterval(saveTimer);
   saveTimer = window.setInterval(() => void persist(), 10000);
@@ -424,6 +566,8 @@ audio.addEventListener("pause", () => {
   notify();
 });
 audio.addEventListener("ended", async () => {
+  // The old title ran out while another one is being loaded.
+  if (!audio.src) return;
   // An end more than 5 s before the part's length is a broken stream, not the end.
   if (endedEarly()) return interrupted();
   // Next part of the same book, else the item is finished.
@@ -431,16 +575,21 @@ audio.addEventListener("ended", async () => {
     await seekGlobal(parts()[state.part + 1].start_ms, true);
     return;
   }
-  const more = state.index + 1 < state.queue.length;
-  // Asked before saving "finished": that takes the item out of its list.
-  const after = !more && state.entry && nextAfter ? await nextAfter(state.entry).catch(() => null) : null;
+  const over = state.index + 1 < state.queue.length ? undefined : state.entry;
+  if (ready?.what) return change(ready.what, over);
+  // Not looked up in time (a very short title, no connection before): now, before "heard" takes the
+  // item out of its list.
+  const n = loads, what = await lookUpNext().catch(() => null);
+  if (n !== loads) return;
+  if (what) return change(what, over);
   await persist(true);
+  if (over) entryOver?.(over);
   void dropPlayed();
-  if (more) await skip(1);
-  else if (after) await after();
 });
 let shownChapter = "";
 audio.addEventListener("timeupdate", () => {
+  // Not for titles skipped at once.
+  if (state.playing && (audio.currentTime > 10 || (duration() > 0 && duration() - position() < 20_000))) void prepareNext();
   // The car's mini player shows the chapter as the artist line.
   const c = chapterLine();
   if (c !== shownChapter && "mediaSession" in navigator && navigator.mediaSession.metadata) {
@@ -541,7 +690,10 @@ function stopWaiting() {
 onConnection(() => online && void retry());
 
 // A copy finished while its item plays from the stream: continue from the copy.
-onOfflineChange(() => void takeCopy());
+onOfflineChange(() => {
+  void recheckNext();
+  void takeCopy();
+});
 async function takeCopy() {
   const it = state.item;
   if (!it || !audio.src || state.waiting || localParts[state.part] || !(await hasLocal(it, state.part))) return;
@@ -554,7 +706,12 @@ document.addEventListener("visibilitychange", () => document.hidden && void pers
 
 // Another device moved on: follow it while this device is not playing the item.
 onRemote((p) => {
+  // A list changed: something else may follow.
+  if (!p.key && ready) ready.stale = true;
   if (!p.key || !state.item || p.key !== state.item.key || state.playing || p.device === myDevice) return;
+  // Heard here and there: nothing to follow.
+  if (heard === p.key && p.finished) return;
+  heard = "";
   const ms = back(state.item, p.position_ms);
   if (!audio.src) {
     cuedMs = ms;

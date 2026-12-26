@@ -135,14 +135,13 @@ async function albumTracks(key: string): Promise<Item[]> {
   return res.items.filter((i) => i.kind === "track");
 }
 
+/** What an entry plays: the titles of an album, else the item itself. */
+const entryItems = async (list: ListName, e: ListEntry): Promise<Item[]> => list === "music" ? albumTracks(e.key)
+  : [{ key: e.key, kind: list === "podcasts" ? "episode" : list === "likes" ? "track" : "book", title: e.title, subtitle: e.subtitle }];
+
 async function playEntry(list: ListName, e: ListEntry) {
-  const entry = { list, key: e.key };
-  if (list === "music") {
-    const tracks = await albumTracks(e.key);
-    if (tracks.length) await start(tracks, 0, entry);
-    return;
-  }
-  await start([{ key: e.key, kind: list === "podcasts" ? "episode" : list === "likes" ? "track" : "book", title: e.title, subtitle: e.subtitle }], 0, entry);
+  const items = await entryItems(list, e);
+  if (items.length) await start(items, 0, { list, key: e.key });
 }
 
 /** Whether the continue list has an entry after this one. */
@@ -156,19 +155,21 @@ async function nextInList(entry: player.Entry) {
   }
 }
 
-// At the end of an item: the next entry of the same list plays.
+// At the end of an item: the next entry of the same list plays. Asked in advance, while the item still
+// plays, so asking changes nothing.
 player.setNextAfter(async (entry) => {
-  let list: ListEntry[];
-  try {
-    list = await api<ListEntry[]>("GET", `/lists/${entry.list}`);
-  } catch {
-    return null;
-  }
+  const list = await api<ListEntry[]>("GET", `/lists/${entry.list}`);
   const i = list.findIndex((x) => x.key === entry.key);
-  if (i < 0) return null;
+  const next = i < 0 ? undefined : list[i + 1];
+  if (!next) return null;
+  const queue: Item[] = await entryItems(entry.list, next);
+  if (!queue.length) return null;
+  const meta = await player.itemMeta(queue[0].key);
+  if (meta) queue[0] = { ...queue[0], ...meta };
+  return { queue, index: 0, entry: { list: entry.list, key: next.key }, started: () => show("np") };
+}, (entry) => {
+  // An album played to its end leaves the list; episodes and books leave it as heard, likes stay.
   if (entry.list === "music") void api("DELETE", `/lists/music/${encodeURIComponent(entry.key)}`).catch(() => undefined);
-  const next = list[i + 1];
-  return next ? () => playEntry(entry.list, next) : null;
 });
 
 /** A short note at the bottom with an undo button. */

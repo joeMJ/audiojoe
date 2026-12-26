@@ -144,9 +144,13 @@ Hörbüchern fehlt der Knopf. Auf schmaleren Bildschirmen als dem des Tesla (wen
 rechts vom Cover) stehen die drei Knöpfe untereinander unter dem Cover, die Bedienknöpfe bleiben
 rechts unten. Links in den Shownotes stehen nur als Text.
 
-Der Browser im Tesla gibt die Tasten am Lenkrad sowie ⏭ und ⏮ der Musikleiste nicht an Webseiten
-weiter; aus der Musikleiste kommt nur Pause/Wiedergabe an. Bedient wird der Web-Player deshalb auf
-dem Bildschirm.
+Mit der Tesla-Software 2026.44.25.4 lässt sich der Web-Player erstmals vollständig über die
+Lenkradtasten steuern: ⏭ und ⏮ wechseln den Titel, bei Folgen und Hörbüchern mit Kapiteln das Kapitel.
+Mit älterer Software kam aus der Musikleiste nur Pause/Wiedergabe an.
+
+Bei Musik lädt der Web-Player den jeweils nächsten Titel schon vorher in den Cache, damit er auch bei
+minimiertem Browser startet, und entfernt ihn nach dem Spielen wieder. Was du selbst speicherst, bleibt.
+In anderen Browsern gilt das nur für Titel bis 48 kHz. Ab 0.3.6.
 
 <p align="center">
   <img src="screenshots/web-player.webp" alt="Web-Player im Format des Auto-Bildschirms" width="580">

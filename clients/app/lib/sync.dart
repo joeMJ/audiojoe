@@ -74,6 +74,7 @@ class Sync {
   Future<void> flush() async {
     if (_flushing || !api.online.value || Stores.pending.data.isEmpty) return;
     _flushing = true;
+    var sent = false;
     try {
       final list = Stores.pending.data.values.toList();
       await api.call('POST', '/playback', body: list);
@@ -83,12 +84,16 @@ class Sync {
           Stores.pending.remove(u['key'] as String);
         }
       }
+      sent = true;
     } catch (_) {
       // stays pending
     } finally {
       _flushing = false;
       pendingCount.value = Stores.pending.data.length;
     }
+    // Saved while this was on its way ("heard" right after a position): send it now, not with the
+    // next save, which may not come.
+    if (sent && Stores.pending.data.isNotEmpty) await flush();
   }
 
   void start() {

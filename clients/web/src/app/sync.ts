@@ -64,6 +64,7 @@ let flushing = false;
 export async function flush() {
   if (flushing || !online) return;
   flushing = true;
+  let sent = false;
   try {
     const list = await idbAll<PositionUpdate>("pending");
     if (list.length) {
@@ -74,12 +75,16 @@ export async function flush() {
         if (cur && cur.updated_at === u.updated_at) await idbDel("pending", u.key);
       }
     }
+    sent = true;
   } catch {
     /* stays pending */
   } finally {
     flushing = false;
     await refreshCount();
   }
+  // Saved while this was on its way ("heard" right after a position): send it now, not with the
+  // next save, which may not come.
+  if (sent && pendingCount) await flush();
 }
 
 let es: EventSource | null = null;
