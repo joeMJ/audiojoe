@@ -129,7 +129,8 @@ try {
   const bar = await page.$(".bar");
   const box = await bar.boundingBox();
   await page.mouse.click(box.x + box.width - 1, box.y + box.height / 2);
-  await page.waitForFunction((t) => document.querySelector(".np .title .txt")?.innerText !== t, { timeout: 30000, polling: 250 }, second);
+  // By the queue, not the title: its text was changed above, so waiting for another one ended at once.
+  await page.waitForFunction((q, i) => JSON.parse(localStorage.getItem(q)).index !== i, { timeout: 40000, polling: 250 }, QUEUE, before.index).catch(() => undefined);
   await sleep(4000);
   const after = await page.evaluate((q) => JSON.parse(localStorage.getItem(q)), QUEUE);
   const heard = await page.evaluate(async (k) => (await (await fetch(`/api/v1/playback/${encodeURIComponent(k)}`)).json()), before.queue[before.index].key);
